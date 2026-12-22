@@ -321,7 +321,7 @@ test("login startup loads independent data in parallel and defers chat", () => {
   assert.match(html.slice(passwordSetupStart, passwordSetupEnd), /startAuthenticatedSession\(authSession, true, initialStateResult\)/);
   assert.match(html, /startAuthenticatedSession\(data\.session, false, initialStateResult\)/);
   assert.doesNotMatch(startup, /await initializeSupabaseChat\(/);
-  assert.match(startup, /unlockApp\(session\);\s*render\(\);\s*startSharedStateChannel\(\);\s*if \(isAppsScriptBackend\) initializeSupabaseChatInBackground\(session\);/);
+  assert.match(startup, /unlockApp\(session\);\s*render\(\);\s*startSharedStateChannel\(\);\s*if \(isSupabaseChatBackend\) initializeSupabaseChatInBackground\(session\);/);
   assert.match(html, /function initializeSupabaseChatInBackground\(session\)/);
 });
 

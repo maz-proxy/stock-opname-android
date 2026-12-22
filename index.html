@@ -4988,11 +4988,15 @@
     });
     const supabaseClient = backendClient;
     const isAppsScriptBackend = window.stockOpnameBackend.isAppsScript();
+    let isSupabaseChatBackend = isAppsScriptBackend;
     let isGoogleAuthMode = false;
     const backendServerSettings = document.getElementById("backend-server-settings");
     const backendServerUrl = document.getElementById("backend-server-url");
     if (backendServerSettings && backendServerUrl) {
-      backendServerSettings.hidden = isAppsScriptBackend;
+      backendServerSettings.hidden = true;
+      window.addEventListener("stockopname-backend-info", (event) => {
+        backendServerSettings.hidden = isAppsScriptBackend || event.detail?.databaseBackend === "google-sheets";
+      });
       backendServerUrl.value = window.stockOpnameBackend.getServerUrl();
       document.getElementById("backend-server-save")?.addEventListener("click", async () => {
         try {
@@ -5353,7 +5357,7 @@
     let chatSupabaseTokenExpiresAt = 0;
     const chatNotificationAudioBuffers = new Map();
     const chatNotificationAudioBufferLoads = new Map();
-    let chatMigrationComplete = !isAppsScriptBackend;
+    let chatMigrationComplete = !isSupabaseChatBackend;
     let chatLegacySnapshot = null;
     let chatConnectionError = false;
     let chatOpenedFromPreview = false;
@@ -7346,7 +7350,7 @@
     }
     function serializeSharedState(value = state) {
       const shared = JSON.parse(JSON.stringify(value));
-      if (isAppsScriptBackend) {
+      if (isSupabaseChatBackend) {
         if (chatMigrationComplete) {
           shared.chatMessages = [];
           shared.chatArchiveMessages = [];
@@ -7620,7 +7624,7 @@
       chatIncomingPreview = null;
       clearTimeout(chatIncomingPreviewTimer);
       chatIncomingPreviewTimer = null;
-      chatMigrationComplete = !isAppsScriptBackend;
+      chatMigrationComplete = !isSupabaseChatBackend;
       chatLegacySnapshot = null;
       chatConnectionError = false;
       document.body.classList.remove("auth-checking");
@@ -7958,6 +7962,11 @@
     }
     async function startAuthenticatedSession(session, freshLogin = false, initialStateResult = null) {
       if (!session?.user) return;
+      if (!isAppsScriptBackend) {
+        const backendInfo = await window.stockOpnameBackend.getBackendInfo();
+        isSupabaseChatBackend = backendInfo.chatBackend === "supabase";
+      }
+      chatMigrationComplete = !isSupabaseChatBackend;
       if (session.user.user_metadata?.must_change_password) {
         showPasswordSetup(session);
         return;
@@ -8034,11 +8043,11 @@
         unlockApp(session);
         render();
         startSharedStateChannel();
-        if (isAppsScriptBackend) initializeSupabaseChatInBackground(session);
+        if (isSupabaseChatBackend) initializeSupabaseChatInBackground(session);
         clearInterval(chatArchiveTimer);
         chatArchiveTimer = setInterval(() => {
           if (archiveExpiredChatMessages()) {
-            if (!isAppsScriptBackend) persist();
+            if (!isSupabaseChatBackend) persist();
             refreshChatWidget();
           } else refreshChatDeleteControls();
         }, CHAT_ARCHIVE_INTERVAL_MS);
@@ -9076,7 +9085,7 @@
       chatSupabaseTokenExpiresAt = 0;
     }
     async function initializeSupabaseChat() {
-      if (!isAppsScriptBackend) return;
+      if (!isSupabaseChatBackend) return;
       if (typeof window.supabase?.createClient !== "function") {
         throw new Error("Library Supabase Realtime tidak tersedia.");
       }
@@ -9276,7 +9285,7 @@
       const previousReadAt = state.chatReadAt?.[userId] || "";
       const readAt = new Date().toISOString();
       state.chatReadAt = { ...(state.chatReadAt || {}), [userId]: readAt };
-      if (isAppsScriptBackend) {
+      if (isSupabaseChatBackend) {
         void updateSupabaseChatReadAt(userId, readAt).catch((error) => {
           if (state.chatReadAt?.[userId] === readAt) {
             state.chatReadAt = { ...(state.chatReadAt || {}), [userId]: previousReadAt };
@@ -15524,7 +15533,7 @@
         confirmLabel: "Hapus",
         destructive: true
       })) return;
-      if (isAppsScriptBackend) {
+      if (isSupabaseChatBackend) {
         try {
           if (!chatSupabaseClient) throw new Error("Chat Supabase belum tersambung.");
           const { data, error } = await chatSupabaseClient.from(CHAT_SUPABASE_MESSAGES_TABLE)
@@ -15540,7 +15549,7 @@
         state.chatArchiveMessages = (state.chatArchiveMessages || []).filter((item) => item.id !== messageId);
       } else if (archived) state.chatArchiveMessages = messages.filter((item) => item.id !== messageId);
       else state.chatMessages = messages.filter((item) => item.id !== messageId);
-      if (isAppsScriptBackend) void removeChatAttachmentFiles([message]);
+      if (isSupabaseChatBackend) void removeChatAttachmentFiles([message]);
       else {
         queueChatAttachmentCleanup([message]);
         persist();
@@ -15565,7 +15574,7 @@
           destructive: true
         }
       )) return;
-      if (isAppsScriptBackend) {
+      if (isSupabaseChatBackend) {
         try {
           if (!chatSupabaseClient) throw new Error("Chat Supabase belum tersambung.");
           let deletion = chatSupabaseClient.from(CHAT_SUPABASE_MESSAGES_TABLE).delete();
@@ -15602,7 +15611,7 @@
         chatArchiveMonth = "";
         chatArchiveSelectedDate = "";
       }
-      if (isAppsScriptBackend) void removeChatAttachmentFiles(messages);
+      if (isSupabaseChatBackend) void removeChatAttachmentFiles(messages);
       else {
         queueChatAttachmentCleanup(messages);
         persist();
@@ -15846,7 +15855,7 @@
         const input = document.getElementById("chat-message-input");
         const text = input?.value.trim();
         if ((!text && !chatSelectedFiles.length) || !authSession?.user?.id) return;
-        if (isAppsScriptBackend && !chatSupabaseClient) {
+        if (isSupabaseChatBackend && !chatSupabaseClient) {
           notify("Chat belum tersambung ke Supabase. Data opname tetap dapat digunakan.");
           return;
         }
@@ -15869,7 +15878,7 @@
               .filter((name) => text.slice(0, 1000).includes(`@${name}`)).slice(0, 20),
             editedAt: new Date().toISOString()
           };
-          if (isAppsScriptBackend) {
+          if (isSupabaseChatBackend) {
             try {
               Object.assign(editingMessage, await updateSupabaseChatMessage(updatedMessage));
             } catch (error) {
@@ -15976,7 +15985,7 @@
           createdAt,
           attachments
         };
-        if (isAppsScriptBackend) {
+        if (isSupabaseChatBackend) {
           try {
             newMessage = await insertSupabaseChatMessage(newMessage);
           } catch (error) {
@@ -16005,7 +16014,7 @@
         chatReplyTo = null;
         chatMentionDraftNames = [];
         state.chatReadAt = { ...(state.chatReadAt || {}), [senderId]: createdAt };
-        if (isAppsScriptBackend) {
+        if (isSupabaseChatBackend) {
           void updateSupabaseChatReadAt(senderId, createdAt).catch((error) => {
             console.error("Status baca chat tidak dapat disimpan setelah pengiriman:", error);
           });

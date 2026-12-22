@@ -6,6 +6,11 @@ from one `/exec` URL. The UI is built from the root `index.html` and
 generated Apps Script HTML. App data is stored in a private Google spreadsheet,
 and uploaded files are stored in private Google Drive folders.
 
+This is an optional Apps Script-hosted deployment for the separate Android
+Apps Script APK. The regular GitHub/Vercel deployment uses Vercel API functions
+with Google Firestore and Drive APIs directly and does not use Apps Script; see
+the root [`README.md`](../README.md) for that setup.
+
 ## 1. Prepare the Apps Script HTML
 
 From the repository root, run:
@@ -129,10 +134,13 @@ Chat keeps the existing Apps Script login, while Supabase stores chat messages,
 read status, and realtime events. Other workspace data remains in Google Sheets;
 chat attachments continue to use private Google Drive storage.
 
+Create a **new Supabase project for this repository**. Do not reuse or change the
+Supabase project used by the running application. In the new project:
+
 1. Apply
    [`20261209000100_stock_opname_chat_realtime.sql`](../supabase/migrations/20261209000100_stock_opname_chat_realtime.sql)
    to the Supabase project using its SQL Editor.
-2. In **Apps Script → Project Settings → Script properties**, add:
+2. In the new Apps Script project's **Project Settings → Script properties**, add:
    - `STOCK_OPNAME_CHAT_SUPABASE_URL`: the project URL
      (`https://<project-ref>.supabase.co`).
    - `STOCK_OPNAME_CHAT_SUPABASE_ANON_KEY`: the project's public anon key.
@@ -147,7 +155,8 @@ chat attachments continue to use private Google Drive storage.
 
 ### Deploy
 
-1. Select **Deploy → New deployment → Web app**.
+1. In a new Apps Script project owned by the new Google account, select
+   **Deploy → New deployment → Web app**.
 2. Set **Execute as** according to the selected sign-in mode:
    - **Username/password:** **Me (Owner)**. App accounts control access to
      data; users do not need Editor access to the spreadsheet or Drive folder.
@@ -159,8 +168,9 @@ chat attachments continue to use private Google Drive storage.
    invited accounts sign in automatically and the server checks the Google
    identity against `STOCK_OPNAME_GOOGLE_USERS` on protected requests.
 4. Deploy, approve access, then copy the `/exec` URL.
-5. Open that URL. This is the app itself; no Vercel frontend, proxy, or
-   `APPS_SCRIPT_WEB_APP_URL` setting is required.
+5. Open that `/exec` URL to use the optional Apps Script-hosted version. This
+   deployment is separate from the GitHub/Vercel hosted project and is not its
+   backend.
 
 When code changes, edit the existing deployment and deploy a new version.
 The `/exec` URL normally remains the same.

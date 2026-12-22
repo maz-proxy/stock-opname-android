@@ -1,10 +1,10 @@
-# Stock Opname — local backend trial
+# Stock Opname Android
 
-This trial keeps active Stock Opname data, chat, and files on the laptop running the app. Supabase is not used for login or active data. Completed sessions remain local by default; an optional outbox can sync finished archives and workbooks, and the Owner can restore them from Supabase. Cloud sync is disabled by default.
+The project supports two separate deployments. Local development uses the laptop backend with SQLite and local files. The hosted GitHub/Vercel deployment uses Vercel API functions, Google Firestore for structured app data, Google Drive for uploaded files, and a separate Supabase project for chat.
 
-Logged-in staff share the same active workspace and chat through the laptop backend. Shared-state writes are debounced by 100 ms, large JSON responses are compressed for faster transfer, and updates stream to connected browsers. If the stream is unavailable, clients retry it and refresh shared state every second until it reconnects. Live session and chat traffic does not use Supabase egress.
+This repository is a separate project. Use new Google, Supabase, and Vercel resources for it; do not change or reuse resources belonging to the running project.
 
-> This is a separate trial project. Do not copy its configuration into the original project, deploy it, or enable cloud sync until the local setup and archive migration have been reviewed. The old Supabase login/admin functions and setup schema have been removed; only the optional completed-archive integration remains.
+In local mode, active data remains on the laptop. The optional completed-archive sync is disabled by default.
 
 ## Requirements
 
@@ -123,12 +123,44 @@ scripts; other environments continue using the browser camera scanner.
 
 ## Publishing
 
-Vercel deploys the frontend from this GitHub repository; authentication and data still use the HTTPS local backend. The browser login page has an **Alamat server laptop** setting. Set it to the laptop's HTTPS address on every device. `gjm.is-cool.dev` redirects to the canonical Vercel origin `https://www.gjm.is-cool.dev`, which is allowlisted by the backend. Vercel hosts only the frontend; it does not host or wake the laptop backend. The laptop must be running and reachable on the same trusted Wi-Fi; browsers must trust the local certificate authority and may ask permission to access devices on the local network.
+Connect this GitHub repository to a **new Vercel project**. Vercel hosts the frontend and runs the API functions in `api/`; the functions call the Google Firestore and Drive APIs directly. The hosted setup does **not** use Apps Script.
 
-## Google Apps Script backend
+## Firestore and Drive backend
 
-The Apps Script deployment is an alternative backend for the same frontend. It stores structured data in Google Sheets and uploaded files in Google Drive. The Vercel API function forwards same-origin app requests to the Apps Script web app, avoiding direct cross-origin browser calls. Set `APPS_SCRIPT_WEB_APP_URL` in the Vercel project's environment variables to the deployed Google Apps Script `/exec` URL, then redeploy Vercel. Do not put that URL or any Google credentials in frontend code.
+The Vercel backend stores structured app data and accounts in Google Firestore, uploaded files in a private Google Drive folder, and chat messages/realtime events in a **new Supabase project**. Chat attachments are stored in Drive. Keep the Firestore project and Drive folder owned by the new Google account; do not reuse the running project's resources.
 
-Deploy the script to execute as its owner so it can access its spreadsheet and Drive folder. The app still enforces its own username/password sessions; do not make Drive files publicly accessible. Apps Script has execution and storage quotas, and cloud synchronization uses polling rather than a persistent realtime connection. Keep a backup of the existing local `data\` directory; switching backends does not migrate local users or stock-opname data automatically.
+### Prepare Google and Supabase
 
-For the step-by-step Apps Script setup, authorization, Web App deployment, and Vercel connection, see [`apps-script/README.md`](./apps-script/README.md).
+1. Using a **new Google account**, create a Google Cloud project, enable the Cloud Firestore API and Google Drive API, and create a Firestore database in Native mode.
+2. Configure OAuth for that account with `https://www.googleapis.com/auth/datastore` and `https://www.googleapis.com/auth/drive` scopes. Generate a refresh token for the account and keep it private. OAuth consent-screen testing mode can expire refresh tokens; production use may require publishing and Google verification for the requested scopes.
+3. Create a private Google Drive folder using the same account. Keep the Google Cloud project ID and folder ID for Vercel configuration.
+4. Create a **new Supabase project** for chat only. Apply [`20261209000100_stock_opname_chat_realtime.sql`](./supabase/migrations/20261209000100_stock_opname_chat_realtime.sql) in its SQL Editor. Do not use the running project's Supabase credentials or data.
+
+### Configure the new Vercel project
+
+Set these environment variables in the new Vercel project (Production):
+
+- `GOOGLE_OAUTH_CLIENT_ID`
+- `GOOGLE_OAUTH_CLIENT_SECRET`
+- `GOOGLE_OAUTH_REFRESH_TOKEN`
+- `GOOGLE_BACKEND_PROJECT_ID`
+- `GOOGLE_BACKEND_DRIVE_FOLDER_ID`
+- `GOOGLE_BACKEND_SETUP_KEY` — a random value of at least 32 characters, needed only for initial setup.
+- `STOCK_OPNAME_CHAT_SUPABASE_URL`
+- `STOCK_OPNAME_CHAT_SUPABASE_ANON_KEY`
+- `STOCK_OPNAME_CHAT_JWT_SECRET` — keep private; never put it in frontend code or GitHub.
+- `STOCK_OPNAME_CHAT_JWT_KEY_ID` — optional.
+- `STOCK_OPNAME_STAFF_RESET_PASSWORD` — temporary password used for staff resets.
+
+After connecting the repo and setting the variables, redeploy. Run the one-time Owner setup from PowerShell, replacing the Vercel URL and key:
+
+```powershell
+$headers = @{ "x-backend-setup-key" = "YOUR_GOOGLE_BACKEND_SETUP_KEY" }
+Invoke-RestMethod -Method Post -Uri "https://YOUR-NEW-VERCEL-DOMAIN/api/setup/bootstrap" -Headers $headers
+```
+
+Save the returned temporary Owner password securely, then remove `GOOGLE_BACKEND_SETUP_KEY` from the Vercel environment and redeploy. The setup endpoint initializes Firestore and creates the `indra` Owner account. This creates a fresh database and does not migrate local data, users, or files from another project.
+
+Firestore documents are stored as compressed application records. Do not manually edit the backend collections. Writes use an atomic Firestore commit with a database revision precondition; conflicting writes are rejected for reload instead of silently overwriting one another. Each application commit is limited to 450 document writes and 8 MiB.
+
+The local laptop backend remains available for local use but is not used by the hosted Vercel deployment. Do not change the running project's GitHub, Vercel, Google, or Supabase resources. The `apps-script/` deployment guide is for the optional Apps Script Android build only, not this hosted backend.

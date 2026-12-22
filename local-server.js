@@ -5,7 +5,7 @@ const http = require("node:http");
 const https = require("node:https");
 const { isDeepStrictEqual } = require("node:util");
 const { DatabaseSync } = require("node:sqlite");
-const { gzipSync } = require("node:zlib");
+const { gzipSync, gunzipSync } = require("node:zlib");
 
 loadEnvFile();
 
@@ -97,12 +97,43 @@ db.exec(`
     size INTEGER NOT NULL,
     created_by TEXT NOT NULL DEFAULT '',
     updated_at TEXT NOT NULL,
+    drive_file_id TEXT NOT NULL DEFAULT '',
     PRIMARY KEY (bucket, object_path)
+  );
+  CREATE TABLE IF NOT EXISTS upload_sessions (
+    upload_id TEXT PRIMARY KEY,
+    user_id TEXT NOT NULL,
+    bucket TEXT NOT NULL,
+    object_path TEXT NOT NULL,
+    content_type TEXT NOT NULL,
+    expected_size INTEGER NOT NULL,
+    chunk_size INTEGER NOT NULL,
+    next_chunk INTEGER NOT NULL DEFAULT 0,
+    upsert INTEGER NOT NULL DEFAULT 0,
+    drive_upload_url TEXT NOT NULL,
+    drive_file_id TEXT NOT NULL DEFAULT '',
+    created_at TEXT NOT NULL
+  );
+  CREATE TABLE IF NOT EXISTS realtime_events (
+    version INTEGER PRIMARY KEY AUTOINCREMENT,
+    channel TEXT NOT NULL,
+    event_json TEXT NOT NULL,
+    created_at TEXT NOT NULL
+  );
+  CREATE TABLE IF NOT EXISTS presence_users (
+    user_id TEXT PRIMARY KEY,
+    channel TEXT NOT NULL,
+    username TEXT NOT NULL,
+    name TEXT NOT NULL,
+    last_seen TEXT NOT NULL
   );
 `);
 const storedFileColumns = db.prepare("PRAGMA table_info(stored_files)").all().map((column) => column.name);
 if (!storedFileColumns.includes("created_by")) {
   db.exec("ALTER TABLE stored_files ADD COLUMN created_by TEXT NOT NULL DEFAULT ''");
+}
+if (!storedFileColumns.includes("drive_file_id")) {
+  db.exec("ALTER TABLE stored_files ADD COLUMN drive_file_id TEXT NOT NULL DEFAULT ''");
 }
 
 const liveStreams = new Map();
@@ -110,6 +141,19 @@ const streamTickets = new Map();
 const signedFileTickets = new Map();
 const presenceUsers = new Map();
 const loginAttempts = new Map();
+let storageAdapter = null;
+const SNAPSHOT_TABLES = [
+  "users",
+  "auth_sessions",
+  "app_state",
+  "audit_events",
+  "local_archives",
+  "archive_outbox",
+  "stored_files",
+  "upload_sessions",
+  "realtime_events",
+  "presence_users"
+];
 
 class ApiError extends Error {
   constructor(status, message, code = "LOCAL_API_ERROR") {
@@ -133,6 +177,36 @@ function loadEnvFile() {
       value = value.slice(1, -1);
     }
     if (key && process.env[key] === undefined) process.env[key] = value;
+  }
+}
+
+function exportDatabaseSnapshot() {
+  const snapshot = {};
+  for (const table of SNAPSHOT_TABLES) snapshot[table] = db.prepare(`SELECT * FROM ${table}`).all();
+  return snapshot;
+}
+
+function importDatabaseSnapshot(snapshot) {
+  const insertOrder = SNAPSHOT_TABLES;
+  const deleteOrder = [...SNAPSHOT_TABLES].reverse();
+  db.exec("PRAGMA foreign_keys = OFF; BEGIN IMMEDIATE");
+  try {
+    for (const table of deleteOrder) db.prepare(`DELETE FROM ${table}`).run();
+    for (const table of insertOrder) {
+      const columns = db.prepare(`PRAGMA table_info(${table})`).all().map((column) => column.name);
+      for (const row of Array.isArray(snapshot?.[table]) ? snapshot[table] : []) {
+        const rowColumns = columns.filter((column) => Object.prototype.hasOwnProperty.call(row, column));
+        if (!rowColumns.length) continue;
+        const columnSql = rowColumns.map((column) => `"${column}"`).join(", ");
+        const placeholders = rowColumns.map(() => "?").join(", ");
+        db.prepare(`INSERT INTO ${table} (${columnSql}) VALUES (${placeholders})`)
+          .run(...rowColumns.map((column) => row[column]));
+      }
+    }
+    db.exec("COMMIT; PRAGMA foreign_keys = ON");
+  } catch (error) {
+    db.exec("ROLLBACK; PRAGMA foreign_keys = ON");
+    throw error;
   }
 }
 
@@ -174,6 +248,11 @@ function sendApiError(response, error) {
 function applyCors(request, response) {
   const origin = request.headers.origin;
   if (!origin) return true;
+  if (storageAdapter?.remote) {
+    const protocol = String(request.headers["x-forwarded-proto"] || "https").split(",")[0].trim();
+    const host = String(request.headers["x-forwarded-host"] || request.headers.host || "").split(",")[0].trim();
+    if (origin === `${protocol}://${host}`) return true;
+  }
   if (!allowedOrigins.has(origin)) return false;
   response.setHeader("Access-Control-Allow-Origin", origin);
   response.setHeader("Vary", "Origin");
@@ -305,6 +384,16 @@ function bearerToken(request) {
 }
 
 function emit(channel, event) {
+  if (storageAdapter?.remote) {
+    db.prepare("INSERT INTO realtime_events (channel, event_json, created_at) VALUES (?, ?, ?)")
+      .run(channel, JSON.stringify(event), isoNow());
+    db.prepare(`
+      DELETE FROM realtime_events
+      WHERE channel = ? AND version NOT IN (
+        SELECT version FROM realtime_events WHERE channel = ? ORDER BY version DESC LIMIT 500
+      )
+    `).run(channel, channel);
+  }
   for (const stream of liveStreams.values()) {
     if (stream.channel !== channel || stream.response.destroyed) continue;
     stream.response.write(`event: ${event.type}\ndata: ${JSON.stringify(event.payload)}\n\n`);
@@ -775,16 +864,25 @@ function buildAuditQuery(input) {
   return { rows, count: total };
 }
 
-async function handleTableRequest(request, response) {
+function sendTableResult(request, response, value) {
+  if (String(request.url || "").split("?")[0] === "/api/state") {
+    const payload = gzipSync(Buffer.from(JSON.stringify(value))).toString("base64");
+    sendJson(response, 200, { encoding: "gzip-base64-json", payload });
+    return;
+  }
+  sendJson(response, 200, value);
+}
+
+async function handleTableRequest(request, response, suppliedInput = null) {
   const user = requireUser(request).user;
-  const input = await readJson(request);
+  const input = suppliedInput || await readJson(request);
   const table = input.table;
   if (table === "stock_opname_state") {
     if (input.action === "select") {
       const row = db.prepare("SELECT id, data, updated_at, version, updated_by FROM app_state WHERE id = ?")
         .get(SESSION_ROW_ID);
       const data = row ? { ...row, data: JSON.parse(row.data) } : null;
-      sendJson(response, 200, { data, count: data ? 1 : 0 });
+      sendTableResult(request, response, { data, count: data ? 1 : 0 });
       return;
     }
     if (input.action === "insert") {
@@ -809,14 +907,14 @@ async function handleTableRequest(request, response) {
       const saved = { id: SESSION_ROW_ID, data: row.data, updated_at: now, version: 1, updated_by: user.id };
       emit(STATE_CHANNEL, { type: "postgres_changes", payload: { new: saved } });
       void publishPendingArchives();
-      sendJson(response, 200, { data: saved, count: 1 });
+      sendTableResult(request, response, { data: saved, count: 1 });
       return;
     }
     if (input.action === "update") {
       const row = db.prepare("SELECT data, version FROM app_state WHERE id = ?").get(SESSION_ROW_ID);
       const filterValue = (field) => input.filters?.find((filter) => filter.field === field && filter.op === "eq")?.value;
       if (filterValue("id") !== SESSION_ROW_ID || !row || Number(row.version) !== Number(filterValue("version"))) {
-        sendJson(response, 200, { data: null, count: 0 });
+        sendTableResult(request, response, { data: null, count: 0 });
         return;
       }
       const currentData = JSON.parse(row.data);
@@ -835,7 +933,7 @@ async function handleTableRequest(request, response) {
         `).run(JSON.stringify(nextData), nextVersion, now, user.id, SESSION_ROW_ID, row.version);
         if (Number(result.changes) !== 1) {
           db.prepare("ROLLBACK").run();
-          sendJson(response, 200, { data: null, count: 0 });
+          sendTableResult(request, response, { data: null, count: 0 });
           return;
         }
         addAuditEvents(nextData, user, currentData);
@@ -848,7 +946,7 @@ async function handleTableRequest(request, response) {
       const saved = { id: SESSION_ROW_ID, updated_at: now, version: nextVersion };
       emit(STATE_CHANNEL, { type: "postgres_changes", payload: { new: { ...saved, data: nextData, updated_by: user.id } } });
       void publishPendingArchives();
-      sendJson(response, 200, { data: saved, count: 1 });
+      sendTableResult(request, response, { data: saved, count: 1 });
       return;
     }
     throw new ApiError(400, "Operasi workspace tidak dikenal.");
@@ -859,6 +957,29 @@ async function handleTableRequest(request, response) {
     return;
   }
   throw new ApiError(404, "Tabel lokal tidak ditemukan.", "PGRST205");
+}
+
+async function handleCompressedStateRequest(request, response) {
+  const input = await readJson(request);
+  let values = {};
+  if (input.valuesGzipBase64) {
+    if (typeof input.valuesGzipBase64 !== "string" || input.valuesGzipBase64.length > MAX_JSON_BYTES) {
+      throw new ApiError(400, "Data workspace terkompresi tidak valid.");
+    }
+    try {
+      values = JSON.parse(gunzipSync(Buffer.from(input.valuesGzipBase64, "base64")).toString("utf8"));
+    } catch {
+      throw new ApiError(400, "Data workspace terkompresi tidak dapat dibaca.");
+    }
+    if (!values || typeof values !== "object" || Array.isArray(values)) {
+      throw new ApiError(400, "Data workspace tidak valid.");
+    }
+  }
+  await handleTableRequest(request, response, {
+    ...input,
+    table: "stock_opname_state",
+    values
+  });
 }
 
 function createUser(username, password, role = "staff", mustChangePassword = true) {
@@ -1012,10 +1133,14 @@ function getLocalStorageUsage() {
     archives[row.status] = Number(row.count);
   }
   let databaseBytes = 0;
-  try {
-    databaseBytes = fs.statSync(DB_PATH).size;
-  } catch (error) {
-    if (error.code !== "ENOENT") throw error;
+  if (storageAdapter?.remote) {
+    databaseBytes = Buffer.byteLength(JSON.stringify(exportDatabaseSnapshot()));
+  } else {
+    try {
+      databaseBytes = fs.statSync(DB_PATH).size;
+    } catch (error) {
+      if (error.code !== "ENOENT") throw error;
+    }
   }
   return {
     databaseBytes,
@@ -1305,6 +1430,105 @@ async function handleCloudArchives(request, response, input, user) {
 async function handleStorage(request, response, url) {
   const bucket = url.searchParams.get("bucket") || "";
   const objectPath = url.searchParams.get("path") || "";
+  if (url.pathname === "/api/storage/upload/init" && request.method === "POST") {
+    const user = requireUser(request).user;
+    const input = await readJson(request);
+    if (!storageAdapter?.startUpload) throw new ApiError(501, "Upload bertahap tidak tersedia pada backend ini.");
+    const uploadBucket = String(input.bucket || bucket);
+    const uploadPath = String(input.path || objectPath);
+    safeFilePath(uploadBucket, uploadPath);
+    const size = Number(input.size);
+    const chunkSize = Number(input.chunkSize || 1024 * 1024);
+    const totalChunks = Number(input.totalChunks);
+    if (!Number.isSafeInteger(size) || size <= 0 || size > MAX_FILE_BYTES
+      || !Number.isSafeInteger(chunkSize) || chunkSize < 256 * 1024 || chunkSize > 1024 * 1024
+      || !Number.isSafeInteger(totalChunks) || totalChunks !== Math.ceil(size / chunkSize)) {
+      throw new ApiError(400, "Ukuran atau jumlah bagian file tidak valid.");
+    }
+    if (uploadBucket === "stock-opname-app-downloads") requireResourceAdmin(user);
+    if (uploadBucket === "stock-opname-chat-attachments" && !uploadPath.startsWith(`${user.id}/`)) {
+      throw new ApiError(403, "Lampiran chat hanya dapat diunggah untuk akun yang sedang login.", "42501");
+    }
+    const existing = db.prepare("SELECT created_by, drive_file_id FROM stored_files WHERE bucket = ? AND object_path = ?")
+      .get(uploadBucket, uploadPath);
+    const upsert = Boolean(input.upsert);
+    if (existing && !upsert) throw new ApiError(409, "File dengan nama tersebut sudah ada.");
+    if (existing && existing.created_by !== user.id && user.role !== "owner" && uploadBucket !== "stock-opname-app-downloads") {
+      throw new ApiError(403, "File milik pengguna lain tidak dapat diganti.", "42501");
+    }
+    const contentType = String(input.contentType || "application/octet-stream").slice(0, 200);
+    const upload = await storageAdapter.startUpload({
+      bucket: uploadBucket,
+      objectPath: uploadPath,
+      contentType,
+      size,
+      existingFileId: existing?.drive_file_id || ""
+    });
+    const uploadId = crypto.randomUUID();
+    db.prepare(`
+      INSERT INTO upload_sessions (
+        upload_id, user_id, bucket, object_path, content_type, expected_size,
+        chunk_size, next_chunk, upsert, drive_upload_url, drive_file_id, created_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?)
+    `).run(uploadId, user.id, uploadBucket, uploadPath, contentType, size,
+      chunkSize, upsert ? 1 : 0, upload.url, existing?.drive_file_id || "", isoNow());
+    sendJson(response, 200, { data: { uploadId } });
+    return;
+  }
+  if (url.pathname === "/api/storage/upload/chunk" && request.method === "POST") {
+    const user = requireUser(request).user;
+    const uploadId = String(url.searchParams.get("uploadId") || "");
+    const index = Number(url.searchParams.get("index"));
+    const upload = db.prepare("SELECT * FROM upload_sessions WHERE upload_id = ?").get(uploadId);
+    if (!upload) throw new ApiError(404, "Sesi upload tidak ditemukan.");
+    if (upload.user_id !== user.id && user.role !== "owner") throw new ApiError(403, "Sesi upload tidak dimiliki pengguna ini.");
+    if (!Number.isSafeInteger(index) || index !== Number(upload.next_chunk)) {
+      throw new ApiError(409, "Bagian file tidak berurutan. Mulai ulang upload.");
+    }
+    const raw = await readBody(request, Number(upload.chunk_size));
+    const start = index * Number(upload.chunk_size);
+    const expectedSize = Math.min(Number(upload.chunk_size), Number(upload.expected_size) - start);
+    if (raw.length !== expectedSize) throw new ApiError(400, "Ukuran bagian file tidak sesuai.");
+    const result = await storageAdapter.uploadChunk({
+      url: upload.drive_upload_url,
+      start,
+      totalSize: Number(upload.expected_size),
+      contents: raw
+    });
+    if (result.fileId) {
+      const now = isoNow();
+      db.prepare(`
+        INSERT INTO stored_files (bucket, object_path, content_type, size, created_by, updated_at, drive_file_id)
+        VALUES (?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(bucket, object_path) DO UPDATE SET
+          content_type = excluded.content_type, size = excluded.size, created_by = excluded.created_by,
+          updated_at = excluded.updated_at, drive_file_id = excluded.drive_file_id
+      `).run(upload.bucket, upload.object_path, upload.content_type, Number(upload.expected_size),
+        user.id, now, result.fileId);
+      db.prepare("UPDATE upload_sessions SET next_chunk = next_chunk + 1, drive_file_id = ? WHERE upload_id = ?")
+        .run(result.fileId, uploadId);
+    } else {
+      db.prepare("UPDATE upload_sessions SET next_chunk = next_chunk + 1 WHERE upload_id = ?").run(uploadId);
+    }
+    sendJson(response, 200, { data: { received: true } });
+    return;
+  }
+  if (url.pathname === "/api/storage/upload/complete" && request.method === "POST") {
+    const user = requireUser(request).user;
+    const input = await readJson(request);
+    const uploadId = String(url.searchParams.get("uploadId") || input.uploadId || "");
+    const upload = db.prepare("SELECT * FROM upload_sessions WHERE upload_id = ?").get(uploadId);
+    if (!upload) throw new ApiError(404, "Sesi upload tidak ditemukan.");
+    if (upload.user_id !== user.id && user.role !== "owner") throw new ApiError(403, "Sesi upload tidak dimiliki pengguna ini.");
+    const file = db.prepare("SELECT size FROM stored_files WHERE bucket = ? AND object_path = ?")
+      .get(upload.bucket, upload.object_path);
+    if (!file || Number(file.size) !== Number(upload.expected_size)) {
+      throw new ApiError(409, "Upload belum lengkap.");
+    }
+    db.prepare("DELETE FROM upload_sessions WHERE upload_id = ?").run(uploadId);
+    sendJson(response, 200, { data: { path: upload.object_path, fullPath: `${upload.bucket}/${upload.object_path}` } });
+    return;
+  }
   if (url.pathname === "/api/storage/upload" && request.method === "POST") {
     const user = requireUser(request).user;
     if (!["stock-opname-workbooks", "stock-opname-chat-attachments", "stock-opname-app-downloads"].includes(bucket)) {
@@ -1318,19 +1542,24 @@ async function handleStorage(request, response, url) {
     const raw = await readBody(request, MAX_FILE_BYTES);
     if (!raw.length) throw new ApiError(400, "File kosong.");
     const target = safeFilePath(bucket, objectPath);
-    fs.mkdirSync(path.dirname(target), { recursive: true });
-    const existing = db.prepare("SELECT created_by FROM stored_files WHERE bucket = ? AND object_path = ?").get(bucket, objectPath);
+    if (!storageAdapter) fs.mkdirSync(path.dirname(target), { recursive: true });
+    const existing = db.prepare("SELECT created_by, drive_file_id FROM stored_files WHERE bucket = ? AND object_path = ?").get(bucket, objectPath);
     if (existing && request.headers["x-storage-upsert"] !== "true") throw new ApiError(409, "File dengan nama tersebut sudah ada.");
     if (existing && existing.created_by !== user.id && user.role !== "owner" && bucket !== "stock-opname-app-downloads") {
       throw new ApiError(403, "File milik pengguna lain tidak dapat diganti.", "42501");
     }
-    fs.writeFileSync(target, raw);
+    const driveFileId = storageAdapter
+      ? await storageAdapter.upload({
+        bucket, objectPath, contentType, contents: raw, existingFileId: existing?.drive_file_id || ""
+      })
+      : (fs.writeFileSync(target, raw), "");
     db.prepare(`
-      INSERT INTO stored_files (bucket, object_path, content_type, size, created_by, updated_at)
-      VALUES (?, ?, ?, ?, ?, ?)
+      INSERT INTO stored_files (bucket, object_path, content_type, size, created_by, updated_at, drive_file_id)
+      VALUES (?, ?, ?, ?, ?, ?, ?)
       ON CONFLICT(bucket, object_path) DO UPDATE SET
-        content_type = excluded.content_type, size = excluded.size, created_by = excluded.created_by, updated_at = excluded.updated_at
-    `).run(bucket, objectPath, contentType, raw.length, user.id, isoNow());
+        content_type = excluded.content_type, size = excluded.size, created_by = excluded.created_by,
+        updated_at = excluded.updated_at, drive_file_id = excluded.drive_file_id
+    `).run(bucket, objectPath, contentType, raw.length, user.id, isoNow(), driveFileId);
     sendJson(response, 200, { data: { path: objectPath, fullPath: `${bucket}/${objectPath}` } });
     return;
   }
@@ -1345,16 +1574,20 @@ async function handleStorage(request, response, url) {
     }
     for (const item of paths) {
       const target = safeFilePath(bucket, item);
-      const file = db.prepare("SELECT created_by FROM stored_files WHERE bucket = ? AND object_path = ?").get(bucket, item);
+      const file = db.prepare("SELECT created_by, drive_file_id FROM stored_files WHERE bucket = ? AND object_path = ?").get(bucket, item);
       if (!file) continue;
       const isChatOwner = bucket === "stock-opname-chat-attachments" && String(item).startsWith(`${user.id}/`);
       if (file && user.role !== "owner" && !isChatOwner && file.created_by !== user.id) {
         throw new ApiError(403, "File milik pengguna lain tidak dapat dihapus.", "42501");
       }
-      try {
-        fs.unlinkSync(target);
-      } catch (error) {
-        if (error.code !== "ENOENT") throw error;
+      if (storageAdapter) {
+        if (file.drive_file_id) await storageAdapter.remove(file.drive_file_id);
+      } else {
+        try {
+          fs.unlinkSync(target);
+        } catch (error) {
+          if (error.code !== "ENOENT") throw error;
+        }
       }
       db.prepare("DELETE FROM stored_files WHERE bucket = ? AND object_path = ?").run(bucket, item);
     }
@@ -1365,7 +1598,11 @@ async function handleStorage(request, response, url) {
     requireUser(request);
     const input = await readJson(request);
     const target = safeFilePath(input.bucket, input.path);
-    if (!fs.existsSync(target)) throw new ApiError(404, "File tidak ditemukan.");
+    if (storageAdapter) {
+      const file = db.prepare("SELECT drive_file_id FROM stored_files WHERE bucket = ? AND object_path = ?")
+        .get(input.bucket, input.path);
+      if (!file?.drive_file_id) throw new ApiError(404, "File tidak ditemukan.");
+    } else if (!fs.existsSync(target)) throw new ApiError(404, "File tidak ditemukan.");
     const lifetime = Math.min(60 * 60 * 1000, Math.max(1000, Number(input.expiresIn || 60) * 1000));
     const ticket = crypto.randomBytes(24).toString("base64url");
     signedFileTickets.set(ticket, {
@@ -1380,27 +1617,58 @@ async function handleStorage(request, response, url) {
   if (url.pathname === "/api/storage/download" && (request.method === "GET" || request.method === "HEAD")) {
     const ticket = signedFileTickets.get(url.searchParams.get("ticket") || "");
     if (!ticket || ticket.expiresAt <= Date.now()) throw new ApiError(403, "Tautan file sudah kedaluwarsa.");
-    sendStoredFile(response, ticket.bucket, ticket.path, ticket.download, request.method === "HEAD");
+    await sendStoredFile(response, ticket.bucket, ticket.path, ticket.download, request.method === "HEAD");
     return;
   }
   if (url.pathname === "/api/storage/public" && (request.method === "GET" || request.method === "HEAD")) {
     if (bucket !== "stock-opname-app-downloads" || objectPath !== "latest.apk") throw new ApiError(404, "File publik tidak ditemukan.");
-    sendStoredFile(response, bucket, objectPath, url.searchParams.get("download") || "", request.method === "HEAD");
+    await sendChunkedOrDirectFile(request, response, bucket, objectPath, url, true);
     return;
   }
   if (url.pathname === "/api/storage/download-authenticated" && (request.method === "GET" || request.method === "HEAD")) {
     requireUser(request);
-    sendStoredFile(response, bucket, objectPath, "", request.method === "HEAD");
+    await sendChunkedOrDirectFile(request, response, bucket, objectPath, url, false);
     return;
   }
   throw new ApiError(404, "Rute file lokal tidak ditemukan.");
 }
 
-function sendStoredFile(response, bucket, objectPath, downloadName = "", headOnly = false) {
+async function sendChunkedOrDirectFile(request, response, bucket, objectPath, url, isPublic) {
+  if (storageAdapter && (url.searchParams.has("meta") || url.searchParams.has("offset"))) {
+    if (!isPublic) requireUser(request);
+    const file = db.prepare("SELECT content_type, size, drive_file_id FROM stored_files WHERE bucket = ? AND object_path = ?")
+      .get(bucket, objectPath);
+    if (!file?.drive_file_id) throw new ApiError(404, "File tidak ditemukan.");
+    const size = Number(file.size);
+    const chunkSize = 1024 * 1024;
+    if (url.searchParams.get("meta") === "1") {
+      sendJson(response, 200, { data: { size, chunkSize, contentType: file.content_type } });
+      return;
+    }
+    const offset = Number(url.searchParams.get("offset"));
+    if (!Number.isSafeInteger(offset) || offset < 0 || offset >= size) throw new ApiError(416, "Rentang file tidak valid.");
+    const end = Math.min(size, offset + chunkSize) - 1;
+    const contents = await storageAdapter.downloadRange(file.drive_file_id, offset, end);
+    response.writeHead(206, {
+      "Content-Type": file.content_type || "application/octet-stream",
+      "Content-Length": contents.length,
+      "Content-Range": `bytes ${offset}-${end}/${size}`,
+      "Cache-Control": "private, no-store",
+      "X-Content-Type-Options": "nosniff"
+    });
+    response.end(contents);
+    return;
+  }
+  await sendStoredFile(response, bucket, objectPath, url.searchParams.get("download") || "", request.method === "HEAD");
+}
+
+async function sendStoredFile(response, bucket, objectPath, downloadName = "", headOnly = false) {
   const target = safeFilePath(bucket, objectPath);
-  const file = db.prepare("SELECT content_type, size FROM stored_files WHERE bucket = ? AND object_path = ?")
+  const file = db.prepare("SELECT content_type, size, drive_file_id FROM stored_files WHERE bucket = ? AND object_path = ?")
     .get(bucket, objectPath);
-  if (!file || !fs.existsSync(target)) throw new ApiError(404, "File tidak ditemukan.");
+  if (!file || (!storageAdapter && !fs.existsSync(target)) || (storageAdapter && !file.drive_file_id)) {
+    throw new ApiError(404, "File tidak ditemukan.");
+  }
   const safeName = String(downloadName || path.basename(objectPath)).replace(/["\r\n]/g, "_");
   response.writeHead(200, {
     "Content-Type": file.content_type || "application/octet-stream",
@@ -1410,6 +1678,7 @@ function sendStoredFile(response, bucket, objectPath, downloadName = "", headOnl
     "X-Content-Type-Options": "nosniff"
   });
   if (headOnly) response.end();
+  else if (storageAdapter) response.end(await storageAdapter.download(file.drive_file_id));
   else fs.createReadStream(target).pipe(response);
 }
 
@@ -1461,11 +1730,96 @@ async function handleAuth(request, response, pathname) {
   throw new ApiError(404, "Rute autentikasi tidak ditemukan.");
 }
 
+function base64UrlJson(value) {
+  return Buffer.from(JSON.stringify(value)).toString("base64url");
+}
+
+async function handleChat(request, response, pathname) {
+  const user = requireUser(request).user;
+  if (pathname === "/api/chat/session" && request.method === "POST") {
+    if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(user.id)) {
+      throw new ApiError(409, "ID akun tidak dapat digunakan untuk identitas chat.", "CHAT_IDENTITY_INVALID");
+    }
+    const url = String(process.env.STOCK_OPNAME_CHAT_SUPABASE_URL || "").replace(/\/+$/, "");
+    const anonKey = String(process.env.STOCK_OPNAME_CHAT_SUPABASE_ANON_KEY || "");
+    const signingSecret = String(process.env.STOCK_OPNAME_CHAT_JWT_SECRET || "");
+    const keyId = String(process.env.STOCK_OPNAME_CHAT_JWT_KEY_ID || "").trim();
+    if (!/^https:\/\/[a-z0-9-]+\.supabase\.co$/i.test(url) || !anonKey || signingSecret.length < 32) {
+      throw new ApiError(503, "Koneksi chat Supabase belum dikonfigurasi untuk project ini.", "CHAT_NOT_CONFIGURED");
+    }
+    const now = Math.floor(Date.now() / 1000);
+    const header = { alg: "HS256", typ: "JWT", ...(keyId ? { kid: keyId } : {}) };
+    const claims = {
+      iss: "supabase",
+      aud: "authenticated",
+      sub: user.id,
+      role: "authenticated",
+      app_role: user.role,
+      app_metadata: { provider: "stock-opname", app_role: user.role },
+      user_metadata: { username: user.username, chat_sender_name: user.username.trim().toLocaleUpperCase() },
+      chat_sender_name: user.username.trim().toLocaleUpperCase(),
+      email: user.email,
+      iat: now,
+      exp: now + 600
+    };
+    const signingInput = `${base64UrlJson(header)}.${base64UrlJson(claims)}`;
+    const signature = crypto.createHmac("sha256", signingSecret).update(signingInput).digest("base64url");
+    sendJson(response, 200, {
+      url,
+      anonKey,
+      accessToken: `${signingInput}.${signature}`,
+      expiresAt: (now + 600) * 1000,
+      legacyMigrationComplete: false
+    });
+    return;
+  }
+  if (pathname === "/api/chat/migration-complete" && request.method === "POST") {
+    requireOwner(user);
+    sendJson(response, 200, { complete: true });
+    return;
+  }
+  throw new ApiError(404, "Rute chat backend tidak ditemukan.");
+}
+
 async function handleRealtime(request, response, url) {
   if (url.pathname === "/api/realtime/ticket" && request.method === "POST") {
     const user = requireUser(request).user;
     const input = await readJson(request);
+    if (storageAdapter?.remote) {
+      if (input.channel !== STATE_CHANNEL && input.channel !== PRESENCE_CHANNEL) {
+        throw new ApiError(400, "Channel lokal tidak dikenal.");
+      }
+      const currentVersion = Number(db.prepare("SELECT COALESCE(MAX(version), 0) AS version FROM realtime_events WHERE channel = ?")
+        .get(input.channel).version);
+      if (input.channel === PRESENCE_CHANNEL) {
+        const users = db.prepare(`
+          SELECT user_id AS userId, username, name FROM presence_users
+          WHERE channel = ? AND last_seen >= ?
+        `).all(PRESENCE_CHANNEL, new Date(Date.now() - 60_000).toISOString());
+        emit(PRESENCE_CHANNEL, { type: "presence", payload: { event: "sync", users } });
+      }
+      sendJson(response, 200, { mode: "poll", version: currentVersion });
+      return;
+    }
     sendJson(response, 200, { ticket: createStreamTicket(user, String(input.channel || "")) });
+    return;
+  }
+  if (url.pathname === "/api/realtime/poll" && request.method === "GET") {
+    requireUser(request);
+    const channel = String(url.searchParams.get("channel") || "");
+    const version = Math.max(0, Number(url.searchParams.get("version") || 0));
+    if (!storageAdapter?.remote || (channel !== STATE_CHANNEL && channel !== PRESENCE_CHANNEL)) {
+      throw new ApiError(404, "Polling realtime tidak tersedia.");
+    }
+    const rows = db.prepare(`
+      SELECT version, event_json FROM realtime_events
+      WHERE channel = ? AND version > ?
+      ORDER BY version ASC LIMIT 100
+    `).all(channel, version);
+    sendJson(response, 200, {
+      events: rows.map((row) => JSON.parse(row.event_json)),
+      version: rows.length ? Number(rows[rows.length - 1].version) : version
+    });
     return;
   }
   if (url.pathname === "/api/realtime/events" && request.method === "GET") {
@@ -1503,6 +1857,24 @@ async function handleRealtime(request, response, url) {
   if (url.pathname === "/api/realtime/presence" && request.method === "POST") {
     const auth = requireUser(request);
     const input = await readJson(request);
+    if (storageAdapter?.remote) {
+      const now = isoNow();
+      db.prepare(`
+        INSERT INTO presence_users (user_id, channel, username, name, last_seen)
+        VALUES (?, ?, ?, ?, ?)
+        ON CONFLICT(user_id) DO UPDATE SET
+          channel = excluded.channel, username = excluded.username, name = excluded.name, last_seen = excluded.last_seen
+      `).run(auth.user.id, PRESENCE_CHANNEL,
+        String(input.username || auth.user.username).slice(0, 60),
+        String(input.name || auth.user.username).slice(0, 60), now);
+      db.prepare("DELETE FROM presence_users WHERE last_seen < ?")
+        .run(new Date(Date.now() - 60_000).toISOString());
+      const users = db.prepare("SELECT user_id AS userId, username, name FROM presence_users WHERE channel = ?")
+        .all(PRESENCE_CHANNEL);
+      emit(PRESENCE_CHANNEL, { type: "presence", payload: { event: "sync", users } });
+      sendJson(response, 200, { status: "ok" });
+      return;
+    }
     const stream = [...liveStreams.values()].find((item) => item.userId === auth.user.id && item.channel === PRESENCE_CHANNEL);
     if (!stream) throw new ApiError(409, "Presence channel belum tersambung.");
     const user = {
@@ -1517,6 +1889,14 @@ async function handleRealtime(request, response, url) {
   }
   if (url.pathname === "/api/realtime/presence" && request.method === "DELETE") {
     const auth = requireUser(request);
+    if (storageAdapter?.remote) {
+      db.prepare("DELETE FROM presence_users WHERE user_id = ?").run(auth.user.id);
+      const users = db.prepare("SELECT user_id AS userId, username, name FROM presence_users WHERE channel = ?")
+        .all(PRESENCE_CHANNEL);
+      emit(PRESENCE_CHANNEL, { type: "presence", payload: { event: "sync", users } });
+      sendJson(response, 200, { status: "ok" });
+      return;
+    }
     const stream = [...liveStreams.values()].find((item) => item.userId === auth.user.id && item.channel === PRESENCE_CHANNEL);
     if (stream?.presence?.key) presenceUsers.delete(stream.presence.key);
     broadcastPresence("sync", PRESENCE_CHANNEL);
@@ -1650,9 +2030,22 @@ async function route(request, response) {
   const url = new URL(request.url, `http://${request.headers.host || "localhost"}`);
   try {
     if (url.pathname === "/api/health" && request.method === "GET") {
-      sendJson(response, 200, { status: "ok", ownerConfigured: Boolean(db.prepare("SELECT 1 FROM users WHERE role = 'owner'").get()) });
+      sendJson(response, 200, {
+        status: "ok",
+        ownerConfigured: Boolean(db.prepare("SELECT 1 FROM users WHERE role = 'owner'").get()),
+        authMode: "password",
+        ...(storageAdapter?.remote ? {
+          chunkedFiles: true,
+          stateTransport: "gzip-base64-json",
+          chatBackend: "supabase",
+          databaseBackend: "google-firestore",
+          fileBackend: "google-drive"
+        } : {})
+      });
     } else if (url.pathname === "/api/table" && request.method === "POST") {
       await handleTableRequest(request, response);
+    } else if (url.pathname === "/api/state" && request.method === "POST") {
+      await handleCompressedStateRequest(request, response);
     } else if (url.pathname.startsWith("/api/functions/") && request.method === "POST") {
       const name = decodeURIComponent(url.pathname.slice("/api/functions/".length));
       await handleFunction(request, response, name);
@@ -1665,6 +2058,8 @@ async function route(request, response) {
       await handleAuth(request, response, url.pathname);
     } else if (url.pathname.startsWith("/api/realtime/")) {
       await handleRealtime(request, response, url);
+    } else if (url.pathname.startsWith("/api/chat/")) {
+      await handleChat(request, response, url.pathname);
     } else {
       serveStatic(request, response, url.pathname);
     }
@@ -1684,6 +2079,19 @@ function createOwner() {
   console.log(`Owner lokal dibuat: ${username}`);
   console.log(`Password sementara (simpan sekarang, tampil sekali): ${password}`);
   console.log("Login lalu ganti password saat diminta.");
+}
+
+function createInitialOwner() {
+  if (db.prepare("SELECT 1 FROM users WHERE role = 'owner'").get()) {
+    throw new ApiError(409, "Akun Owner sudah dibuat.", "OWNER_ALREADY_CONFIGURED");
+  }
+  const password = makeTemporaryPassword();
+  createUser("indra", password, "owner", true);
+  return { username: "indra", temporaryPassword: password };
+}
+
+function setStorageAdapter(adapter) {
+  storageAdapter = adapter;
 }
 
 function startServer(options = {}) {
@@ -1737,4 +2145,14 @@ if (require.main === module) {
   }
 }
 
-module.exports = { createUser, db, publishPendingArchives, startServer };
+module.exports = {
+  createInitialOwner,
+  createUser,
+  db,
+  exportDatabaseSnapshot,
+  importDatabaseSnapshot,
+  publishPendingArchives,
+  route,
+  setStorageAdapter,
+  startServer
+};

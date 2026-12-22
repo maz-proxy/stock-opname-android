@@ -51,6 +51,9 @@
         }
         if (!response.ok) throw new Error(data.message || `Backend mengembalikan HTTP ${response.status}.`);
         backendInfo = data;
+        if (typeof CustomEvent === "function" && typeof window.dispatchEvent === "function") {
+          window.dispatchEvent(new CustomEvent("stockopname-backend-info", { detail: backendInfo }));
+        }
         return backendInfo;
       }).finally(() => {
         backendInfoPromise = null;
@@ -319,7 +322,9 @@
       }
       try {
         let result;
-        if (isAppsScript && this.table === "stock_opname_state") {
+        const info = await getBackendInfo();
+        if (this.table === "stock_opname_state"
+          && (isAppsScript || info.stateTransport === "gzip-base64-json")) {
           const compressedState = await fetchJson("/api/state", {
             method: "POST",
             body: {
@@ -330,7 +335,7 @@
             signal: this.signal
           }, current.access_token);
           if (compressedState?.encoding !== "gzip-base64-json" || typeof compressedState.payload !== "string") {
-            throw new Error("Respons sinkronisasi data terkompresi dari Apps Script tidak valid.");
+            throw new Error("Respons sinkronisasi data terkompresi dari backend tidak valid.");
           }
           try {
             result = JSON.parse(await ungzipBase64(compressedState.payload));

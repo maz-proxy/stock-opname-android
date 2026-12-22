@@ -15,7 +15,14 @@ process.env.LOCAL_BACKEND_PFX_PATH = "";
 process.env.LOCAL_BACKEND_ALLOWED_ORIGINS = "https://localhost";
 process.env.STOCK_OPNAME_STAFF_RESET_PASSWORD = "configured-staff-reset-pass";
 
-const { createUser, db, publishPendingArchives, startServer } = require("../local-server");
+const {
+  createUser,
+  db,
+  exportDatabaseSnapshot,
+  importDatabaseSnapshot,
+  publishPendingArchives,
+  startServer
+} = require("../local-server");
 
 test("local backend authenticates users and uploads/restores completed archives through mocked Supabase", async (t) => {
   assert.throws(
@@ -23,6 +30,10 @@ test("local backend authenticates users and uploads/restores completed archives 
     /Akses jaringan memerlukan sertifikat HTTPS/
   );
   const owner = createUser("indra", "owner-pass-123", "owner", false);
+  const initialSnapshot = exportDatabaseSnapshot();
+  db.prepare("DELETE FROM users WHERE id = ?").run(owner.id);
+  importDatabaseSnapshot(initialSnapshot);
+  assert.equal(db.prepare("SELECT COUNT(*) AS count FROM users").get().count, 1);
   const server = startServer({ host: "127.0.0.1", port: 0 });
   const realtimeReaders = [];
   t.after(async () => {
