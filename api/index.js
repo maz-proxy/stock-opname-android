@@ -11,6 +11,15 @@ localServer.setStorageAdapter({ ...driveStorage, remote: true });
 
 let activeRequest = Promise.resolve();
 
+function normalizeRewrittenPath(request) {
+  const url = new URL(request.url, `https://${request.headers.host || "localhost"}`);
+  if (url.pathname !== "/api/index" || !url.searchParams.has("__vercel_api_path")) return;
+  const apiPath = url.searchParams.get("__vercel_api_path");
+  url.searchParams.delete("__vercel_api_path");
+  url.pathname = `/api/${String(apiPath || "").replace(/^\/+/, "")}`;
+  request.url = `${url.pathname}${url.search}`;
+}
+
 function jsonResponse(response, status, value) {
   response.statusCode = status;
   response.setHeader("Content-Type", "application/json; charset=utf-8");
@@ -142,6 +151,7 @@ async function runWithDatabase(request, response) {
 }
 
 async function handler(request, response) {
+  normalizeRewrittenPath(request);
   const url = new URL(request.url, `https://${request.headers.host || "localhost"}`);
   if (!url.pathname.startsWith("/api/")) {
     jsonResponse(response, 404, { message: "Route API tidak ditemukan.", code: "NOT_FOUND" });

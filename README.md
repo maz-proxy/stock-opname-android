@@ -123,7 +123,7 @@ scripts; other environments continue using the browser camera scanner.
 
 ## Publishing
 
-Connect this GitHub repository to a **new Vercel project**. Vercel hosts the frontend and routes all API URLs through one catch-all serverless function, keeping the deployment within the Hobby plan's 12-function limit. That function calls the Google Firestore and Drive APIs directly. The hosted setup does **not** use Apps Script.
+Connect this GitHub repository to a **new Vercel project**. Vercel hosts the frontend and rewrites all API URLs to one serverless function, keeping the deployment within the Hobby plan's 12-function limit. That function calls the Google Firestore and Drive APIs directly. The hosted setup does **not** use Apps Script.
 
 ## Firestore and Drive backend
 

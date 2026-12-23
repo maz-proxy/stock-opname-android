@@ -3,7 +3,7 @@ const fs = require("node:fs");
 const path = require("node:path");
 const { Readable } = require("node:stream");
 const test = require("node:test");
-const handler = require("../api/[...path].js");
+const handler = require("../api/index.js");
 
 function makeRequest(url = "/api/health") {
   const request = Readable.from([]);
@@ -32,9 +32,32 @@ test("all API URLs are served by one Vercel function", () => {
     });
   }
   collectRoutes(apiRoot);
-  assert.deepEqual(functionFiles, ["[...path].js"]);
+  assert.deepEqual(functionFiles, ["index.js"]);
   assert.equal(typeof handler, "function");
   assert.equal(handler.config?.api?.bodyParser, false);
+  const config = JSON.parse(fs.readFileSync(path.join(__dirname, "..", "vercel.json"), "utf8"));
+  assert.deepEqual(config.rewrites, [{
+    source: "/api/:path*",
+    destination: "/api/index?__vercel_api_path=:path*"
+  }]);
+});
+
+test("Vercel rewrite dispatches nested paths and preserves application query parameters", async () => {
+  const previousSetupKey = process.env.GOOGLE_BACKEND_SETUP_KEY;
+  delete process.env.GOOGLE_BACKEND_SETUP_KEY;
+  try {
+    const request = makeRequest("/api/index?__vercel_api_path=setup%2Fbootstrap&path=workspace%2Fmain");
+    request.method = "POST";
+    const response = makeResponse();
+    await handler(request, response);
+    assert.equal(response.statusCode, 503);
+    assert.equal(JSON.parse(response.body).code, "SETUP_NOT_CONFIGURED");
+    assert.equal(new URL(request.url, "https://example.vercel.app").pathname, "/api/setup/bootstrap");
+    assert.equal(new URL(request.url, "https://example.vercel.app").searchParams.get("path"), "workspace/main");
+  } finally {
+    if (previousSetupKey === undefined) delete process.env.GOOGLE_BACKEND_SETUP_KEY;
+    else process.env.GOOGLE_BACKEND_SETUP_KEY = previousSetupKey;
+  }
 });
 
 test("Vercel health reports missing Google API configuration explicitly", async () => {
