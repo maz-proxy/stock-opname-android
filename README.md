@@ -163,6 +163,8 @@ Save the returned temporary Owner password securely, then remove `GOOGLE_BACKEND
 
 Firestore documents are stored as compressed application records. Do not manually edit the backend collections. Writes use an atomic Firestore commit with a database revision precondition; conflicting writes are rejected for reload instead of silently overwriting one another. Each application commit is limited to 450 document writes and 8 MiB.
 
+Vercel briefly reuses Firestore snapshots for realtime polling to reduce duplicate reads. Firestore's daily free read quota still applies and depends on active users and stored data; monitor the project's Cloud Firestore API quotas. If the quota is exhausted, backend requests can fail until it resets. Enabling billing can incur charges.
+
 If OAuth fails, `GOOGLE_AUTH_INVALID_GRANT` means Google rejected the refresh token (often because it was revoked, expired, or issued for a different OAuth client); `GOOGLE_AUTH_INVALID_CLIENT` means the Client ID and Client Secret were rejected. After changing Vercel environment variables, redeploy before testing again.
 
 The local laptop backend remains available for local use but is not used by the hosted Vercel deployment. Do not change the running project's GitHub, Vercel, Google, or Supabase resources. The `apps-script/` deployment guide is for the optional Apps Script Android build only, not this hosted backend.

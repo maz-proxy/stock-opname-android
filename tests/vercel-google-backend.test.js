@@ -1,8 +1,10 @@
 const assert = require("node:assert/strict");
+const crypto = require("node:crypto");
 const fs = require("node:fs");
 const path = require("node:path");
 const { Readable } = require("node:stream");
 const test = require("node:test");
+const { gzipSync } = require("node:zlib");
 const handler = require("../api/index.js");
 
 function makeRequest(url = "/api/health") {
@@ -274,6 +276,119 @@ test("first-time setup creates and authenticates the Owner through Firestore", a
     assert.equal(login.data.requires_password_change, true);
   } finally {
     global.fetch = previousFetch;
+    for (const [name, value] of saved) {
+      if (value === undefined) delete process.env[name];
+      else process.env[name] = value;
+    }
+  }
+});
+
+test("realtime poll requests reuse a short-lived Firestore snapshot", async () => {
+  const variables = {
+    GOOGLE_OAUTH_CLIENT_ID: "client-id",
+    GOOGLE_OAUTH_CLIENT_SECRET: "client-secret",
+    GOOGLE_OAUTH_REFRESH_TOKEN: "refresh-token",
+    GOOGLE_BACKEND_PROJECT_ID: "project-id",
+    GOOGLE_BACKEND_DRIVE_FOLDER_ID: "folder-id"
+  };
+  const saved = new Map(Object.keys(variables).map((name) => [name, process.env[name]]));
+  Object.assign(process.env, variables);
+  const previousFetch = global.fetch;
+  const previousNow = Date.now;
+  const documents = new Map();
+  const rootName = "projects/project-id/databases/(default)/documents/_meta/state";
+  const accessToken = "realtime-poll-access-token";
+  const tokenHash = crypto.createHash("sha256").update(accessToken).digest("hex");
+  let currentTime = previousNow();
+  let listRequests = 0;
+
+  function recordDocument(collection, key, row) {
+    const id = crypto.createHash("sha256").update(`${key}\u0000${0}`).digest("hex");
+    const name = `projects/project-id/databases/(default)/documents/${collection}/${id}`;
+    documents.set(name, {
+      name,
+      fields: {
+        recordKey: { stringValue: String(key) },
+        chunkIndex: { integerValue: "0" },
+        chunkCount: { integerValue: "1" },
+        payload: { stringValue: gzipSync(Buffer.from(JSON.stringify(row))).toString("base64") }
+      }
+    });
+  }
+
+  recordDocument("users", "owner-id", {
+    id: "owner-id",
+    username: "indra",
+    password_salt: "salt",
+    password_hash: "hash",
+    role: "owner",
+    disabled: 0,
+    must_change_password: 0,
+    created_at: new Date().toISOString()
+  });
+  recordDocument("auth_sessions", tokenHash, {
+    token_hash: tokenHash,
+    user_id: "owner-id",
+    expires_at: new Date(Date.now() + 60_000).toISOString(),
+    created_at: new Date().toISOString()
+  });
+  documents.set(rootName, {
+    name: rootName,
+    fields: { version: { integerValue: "1" } },
+    updateTime: "revision-1"
+  });
+
+  global.fetch = async (input) => {
+    const url = String(input);
+    if (url === "https://oauth2.googleapis.com/token") {
+      return new Response(JSON.stringify({ access_token: "access-token", expires_in: 3600 }), { status: 200 });
+    }
+    const requestUrl = new URL(url);
+    if (requestUrl.pathname.endsWith("/_meta/state")) {
+      return new Response(JSON.stringify(documents.get(rootName)), { status: 200 });
+    }
+    if (requestUrl.pathname.includes("/documents/")) {
+      listRequests++;
+      const collection = requestUrl.pathname.split("/documents/")[1].split("/")[0];
+      const listed = [...documents.values()]
+        .filter((document) => document.name.includes(`/documents/${collection}/`));
+      return new Response(JSON.stringify({ documents: listed }), { status: 200 });
+    }
+    throw new Error(`Unexpected fetch ${url}`);
+  };
+  Date.now = () => currentTime;
+
+  function pollRequest() {
+    const request = makeRequest("/api/realtime/poll?channel=stock-opname-state%3Astock-opname-team&version=0");
+    request.headers.authorization = `Bearer ${accessToken}`;
+    return request;
+  }
+
+  try {
+    const firstPoll = makeResponse();
+    await handler(pollRequest(), firstPoll);
+    assert.equal(firstPoll.statusCode, 200);
+    const requestsAfterFirstPoll = listRequests;
+    assert.ok(requestsAfterFirstPoll > 0);
+
+    const secondPoll = makeResponse();
+    await handler(pollRequest(), secondPoll);
+    assert.equal(secondPoll.statusCode, 200);
+    assert.equal(listRequests, requestsAfterFirstPoll);
+
+    currentTime += 2_001;
+    const expiredCachePoll = makeResponse();
+    await handler(pollRequest(), expiredCachePoll);
+    assert.equal(expiredCachePoll.statusCode, 200);
+    assert.equal(listRequests, requestsAfterFirstPoll + 10);
+
+    const health = makeResponse();
+    await handler(makeRequest("/api/health"), health);
+    assert.equal(health.statusCode, 200);
+    assert.equal(listRequests, requestsAfterFirstPoll + 20);
+  } finally {
+    global.fetch = previousFetch;
+    Date.now = previousNow;
     for (const [name, value] of saved) {
       if (value === undefined) delete process.env[name];
       else process.env[name] = value;

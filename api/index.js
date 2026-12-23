@@ -10,6 +10,8 @@ const localServer = require("../local-server");
 localServer.setStorageAdapter({ ...driveStorage, remote: true });
 
 let activeRequest = Promise.resolve();
+const REALTIME_POLL_SNAPSHOT_CACHE_MS = 2_000;
+let realtimePollSnapshotCache = null;
 
 function normalizeRewrittenPath(request) {
   const url = new URL(request.url, `https://${request.headers.host || "localhost"}`);
@@ -107,6 +109,7 @@ async function bootstrap(request, response) {
   const owner = localServer.createInitialOwner();
   const nextSnapshot = localServer.exportDatabaseSnapshot();
   await firestoreStore.saveSnapshot(nextSnapshot, stored.revision, stored.version, stored.snapshot);
+  realtimePollSnapshotCache = null;
   jsonResponse(response, 201, {
     username: owner.username,
     temporaryPassword: owner.temporaryPassword,
@@ -116,12 +119,21 @@ async function bootstrap(request, response) {
 
 async function runWithDatabase(request, response) {
   const url = new URL(request.url, `https://${request.headers.host || "localhost"}`);
+  const isRealtimePoll = request.method === "GET" && url.pathname === "/api/realtime/poll";
+  if (!isRealtimePoll) realtimePollSnapshotCache = null;
   if (url.pathname === "/api/setup/bootstrap" && request.method === "POST") {
     await bootstrap(request, response);
     return;
   }
 
-  const stored = await firestoreStore.loadSnapshot();
+  let stored;
+  if (isRealtimePoll && realtimePollSnapshotCache
+    && Date.now() - realtimePollSnapshotCache.cachedAt < REALTIME_POLL_SNAPSHOT_CACHE_MS) {
+    stored = realtimePollSnapshotCache.stored;
+  } else {
+    stored = await firestoreStore.loadSnapshot();
+    if (isRealtimePoll) realtimePollSnapshotCache = { stored, cachedAt: Date.now() };
+  }
   localServer.importDatabaseSnapshot(stored.snapshot);
   const before = stored.snapshot;
   const buffered = createBufferedResponse(request);
@@ -134,6 +146,7 @@ async function runWithDatabase(request, response) {
   const after = localServer.exportDatabaseSnapshot();
   const updates = changedTables(before, after);
   if (updates.length) {
+    realtimePollSnapshotCache = null;
     try {
       await firestoreStore.saveSnapshot(after, stored.revision, stored.version, before, updates);
     } catch (error) {
