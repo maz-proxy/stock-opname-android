@@ -1,8 +1,8 @@
 const assert = require("node:assert/strict");
 const crypto = require("node:crypto");
 const test = require("node:test");
-const store = require("../api/google-firestore-store");
-const drive = require("../api/google-drive-storage");
+const store = require("../lib/vercel/google-firestore-store");
+const drive = require("../lib/vercel/google-drive-storage");
 
 const environment = {
   GOOGLE_OAUTH_CLIENT_ID: "client-id",

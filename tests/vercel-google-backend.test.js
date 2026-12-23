@@ -21,26 +21,20 @@ function makeResponse() {
   };
 }
 
-test("nested Vercel API routes use the direct Google backend handler", () => {
+test("all API URLs are served by one Vercel function", () => {
   const apiRoot = path.join(__dirname, "..", "api");
-  const routeFiles = [];
+  const functionFiles = [];
   function collectRoutes(directory) {
     fs.readdirSync(directory, { withFileTypes: true }).forEach((entry) => {
       const entryPath = path.join(directory, entry.name);
       if (entry.isDirectory()) collectRoutes(entryPath);
-      else if (entry.name !== "[...path].js"
-        && !["google-api.js", "google-drive-storage.js", "google-firestore-store.js"].includes(entry.name)) {
-        routeFiles.push(entryPath);
-      }
+      else functionFiles.push(path.relative(apiRoot, entryPath));
     });
   }
   collectRoutes(apiRoot);
-  assert.ok(routeFiles.length > 0);
-  routeFiles.forEach((routeFile) => {
-    const route = require(routeFile);
-    assert.equal(typeof route, "function", routeFile);
-    assert.equal(route.config?.api?.bodyParser, false, routeFile);
-  });
+  assert.deepEqual(functionFiles, ["[...path].js"]);
+  assert.equal(typeof handler, "function");
+  assert.equal(handler.config?.api?.bodyParser, false);
 });
 
 test("Vercel health reports missing Google API configuration explicitly", async () => {

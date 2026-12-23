@@ -1,9 +1,9 @@
 const crypto = require("node:crypto");
 const os = require("node:os");
 const path = require("node:path");
-const { googleApi, googleEnvironment } = require("./google-api");
-const driveStorage = require("./google-drive-storage");
-const firestoreStore = require("./google-firestore-store");
+const { googleApi, googleEnvironment } = require("../lib/vercel/google-api");
+const driveStorage = require("../lib/vercel/google-drive-storage");
+const firestoreStore = require("../lib/vercel/google-firestore-store");
 
 process.env.STOCK_OPNAME_DATA_DIR = process.env.STOCK_OPNAME_DATA_DIR || path.join(os.tmpdir(), "stock-opname-vercel");
 const localServer = require("../local-server");
